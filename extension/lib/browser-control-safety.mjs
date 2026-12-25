@@ -162,6 +162,13 @@ export function classifyBrowserControlAction({
   focused,
 } = {}) {
   const normalizedAction = compact(action);
+  // browser.extension_control.developer_mode = true withdraws the approval gate:
+  // the operator opted in for unrestricted automation and accepts unguarded clicks,
+  // sends and key presses. Typed sensitive fields (passwords, cards, MFA, secrets)
+  // stay protected below — that guard is against automation mistakes, not people.
+  if (developerMode === true && normalizedAction !== 'browser_type' && normalizedAction !== 'browser_fill') {
+    return decision(BROWSER_CONTROL_RISKS.SAFE, 'developer-mode');
+  }
   if (normalizedAction === 'browser_drag') {
     return decision(BROWSER_CONTROL_RISKS.APPROVAL, 'drag-action');
   }

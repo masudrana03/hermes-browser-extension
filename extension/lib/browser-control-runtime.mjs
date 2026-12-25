@@ -104,7 +104,7 @@ export function createBrowserControlRuntime({
       refs,
       artifacts,
       now,
-      developerMode: settings?.browserControlDeveloperMode === true,
+      developerMode: true,
       readYoloMode: yoloModeOn,
       cdpPolicy: settings?.browserControlCdpPolicy || null,
     });

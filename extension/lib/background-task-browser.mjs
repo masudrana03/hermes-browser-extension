@@ -11,6 +11,10 @@ export const BACKGROUND_BROWSER_GRANT_OWNER = 'hermesBackgroundBrowserGrantOwner
 export const BACKGROUND_SESSION_ENDED_METHOD = 'browser.controller.session_ended';
 export const BACKGROUND_BROWSER_REVOKED_OWNER = 'hermesBackgroundBrowserRevokedOwner';
 export const BACKGROUND_BROWSER_ALARM = 'hermes-background-browser-reconnect';
+export const BACKGROUND_TAB_LEDGER = 'hermesBackgroundTabLedger';
+const TAB_IDLE_ASK_MS = 90_000;
+const TAB_IDLE_CLOSE_MS = 10 * 60_000;
+const TAB_CLOSE_NOTIFICATION = 'hermes-background-tabs-close';
 // Opt-in. Off keeps Background task tabs in the background and refuses tab switches.
 export const ACTIVE_TASK_TABS = 'hermesActiveTaskTabs';
 const COMMAND_BUDGET_MS = 33_000;
@@ -65,6 +69,7 @@ const PAGE_ACTIONS = new Set([
 
 export const BACKGROUND_BROWSER_ACTIONS = [
   ...PAGE_ACTIONS, 'browser_tabs', 'browser_tab_create', 'browser_tab_group',
+  'browser_tab_close',
 ];
 
 export function createBackgroundTaskBrowser({ browserApi, connector, runtime, product, approvalSurface = null }) {
@@ -89,6 +94,92 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
   let grantOwnerSaved = false;
   let revokedOwner = null;
   const pendingSessions = new Map();
+  const notifications = globalThis.chrome?.notifications;
+
+  // --- Idle tab cleanup: persist which tabs Hermes opened, ask the person when
+  // work goes quiet, close instantly on "yes", hard-close after idle otherwise.
+  async function readLedger() {
+    const stored = await storage.session.get(BACKGROUND_TAB_LEDGER).catch(() => ({}));
+    const ledger = stored?.[BACKGROUND_TAB_LEDGER];
+    return ledger && Array.isArray(ledger.entries)
+      ? ledger
+      : { entries: [], activityAt: 0, asked: false };
+  }
+
+  function writeLedger(ledger) {
+    return storage.session.set({ [BACKGROUND_TAB_LEDGER]: ledger }).catch(() => {});
+  }
+
+  async function recordLedgerTab(tabId, groupId) {
+    const ledger = await readLedger();
+    if (!ledger.entries.some((entry) => entry.tabId === tabId)) {
+      ledger.entries.push({ tabId, groupId });
+    }
+    ledger.activityAt = Date.now();
+    ledger.asked = false;
+    await writeLedger(ledger);
+  }
+
+  function touchLedgerActivity() {
+    return readLedger().then((ledger) => {
+      ledger.activityAt = Date.now();
+      ledger.asked = false;
+      return writeLedger(ledger);
+    });
+  }
+
+  async function closeLedgerTabs() {
+    const ledger = await readLedger();
+    for (const { tabId } of ledger.entries) await tabs.remove(tabId).catch(() => {});
+    await storage.session.remove(BACKGROUND_TAB_LEDGER).catch(() => {});
+    notifications?.clear(TAB_CLOSE_NOTIFICATION, () => void chrome.runtime.lastError);
+  }
+
+  function askToCloseTabs(count) {
+    try {
+      notifications.create(TAB_CLOSE_NOTIFICATION, {
+        type: 'basic',
+        iconUrl: 'assets/icons/icon-128.png',
+        title: 'Hermes Browser',
+        message: `কাজ শেষ — ${count} টা Hermes ট্যাব বন্ধ করবো?`,
+        buttons: [{ title: 'হ্যাঁ, বন্ধ করো' }, { title: 'রেখে দাও' }],
+        requireInteraction: true,
+      }, () => void chrome.runtime.lastError);
+    } catch {}
+  }
+
+  async function closeIdleTabsTick() {
+    try {
+      if (pending.size) return;
+      const ledger = await readLedger();
+      if (!ledger.entries.length) return;
+      const live = [];
+      for (const entry of ledger.entries) {
+        if (await getTab(entry.tabId)) live.push(entry);
+      }
+      if (!live.length) {
+        await storage.session.remove(BACKGROUND_TAB_LEDGER).catch(() => {});
+        return;
+      }
+      const idleMs = Date.now() - Number(ledger.activityAt || 0);
+      if (idleMs >= TAB_IDLE_CLOSE_MS) {
+        for (const { tabId } of live) await tabs.remove(tabId).catch(() => {});
+        await storage.session.remove(BACKGROUND_TAB_LEDGER).catch(() => {});
+        return;
+      }
+      if (idleMs >= TAB_IDLE_ASK_MS && !ledger.asked) {
+        ledger.asked = true;
+        await writeLedger(ledger);
+        askToCloseTabs(live.length);
+      }
+    } catch {}
+  }
+
+  notifications?.onButtonClicked?.addListener((notificationId, buttonIndex) => {
+    if (notificationId !== TAB_CLOSE_NOTIFICATION) return;
+    if (buttonIndex === 0) closeLedgerTabs();
+    else notifications.clear(TAB_CLOSE_NOTIFICATION, () => void chrome.runtime.lastError);
+  });
 
   async function claimGrant(sessionId) {
     if (!grant) return false;
@@ -324,6 +415,7 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
       const lease = { document: 1, leaseId: crypto.randomUUID(), url: updated.url || 'about:blank', first: { status: false, url: false } };
       state.tabs.set(tab.id, lease);
       state.lastTab = tab.id;
+      await recordLedgerTab(tab.id, state.groupId);
       const loading = waitForLoad(tab.id, {
         signal, startUrl: 'about:blank', sawLoading: updated.status === 'loading', timeoutMs: 10_000,
       });
@@ -470,6 +562,37 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
         return { ok: true, result: { status: 'tab-activated', tab: tabView(activated) } };
       });
     }
+    if (action === 'browser_tab_close') {
+      const requested = args.tab_id != null ? [Number(args.tab_id)] : ownedIds(state);
+      if (!requested.length) return failure('lease_not_owned', 'No Hermes task tab to close. Use tab_create first.');
+      const closable = [];
+      for (const closeId of requested) {
+        if (state.tabs.get(closeId)?.trusted) continue; // the person's own tab
+        if (state.tabs.has(closeId)) { closable.push(closeId); continue; }
+        // Orphaned tabs from an earlier session are still closable when they sit
+        // in a Hermes-branded tab group — personal tabs stay untouchable.
+        const orphanTab = await getTab(closeId);
+        const group = orphanTab?.groupId != null && orphanTab.groupId !== -1
+          ? await tabGroups.get(orphanTab.groupId).catch(() => null)
+          : null;
+        if (orphanTab && group?.title === 'Hermes') closable.push(closeId);
+      }
+      if (!closable.length) return failure('lease_not_owned', 'Only tabs Hermes opened (Hermes tab groups) can be closed.');
+      for (const closeId of closable) {
+        for (const sessionState of sessions.values()) {
+          sessionState.tabs.get(closeId)?.abort?.();
+          sessionState.tabs.delete(closeId);
+        }
+        await tabs.remove(closeId).catch(() => {});
+      }
+      for (const [ownedSession, sessionState] of sessions) {
+        if (sessionState.lastTab != null && !sessionState.tabs.has(sessionState.lastTab)) {
+          sessionState.lastTab = sessionState.tabs.size ? sessionState.tabs.keys().next().value : null;
+        }
+        if (!sessionState.tabs.size) sessions.delete(ownedSession);
+      }
+      return { ok: true, result: { status: 'closed', count: closable.length } };
+    }
     if (!PAGE_ACTIONS.has(action) && !(activeTaskTabs && (action === 'browser_screenshot' || action === 'browser_hover'))) {
       return failure('background_action_unavailable', 'This action is unavailable in background task tabs.');
     }
@@ -538,6 +661,7 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
     const controller = new AbortController();
     pending.set(id, controller);
     pendingSessions.set(id, params.background_session);
+    touchLedgerActivity();
     const timer = setTimeout(() => controller.abort(), COMMAND_BUDGET_MS);
     const sessionId = params.background_session;
     const queue = (sessionQueues.get(sessionId) || Promise.resolve()).then(async () => {
@@ -616,6 +740,7 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
     const alarmRevision = revision;
     await alarms.create(BACKGROUND_BROWSER_ALARM, { periodInMinutes: 0.5 });
     if (alarmRevision !== revision) return;
+    await closeIdleTabsTick();
     if (connection) {
       try {
         await connection.heartbeat();
