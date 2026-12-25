@@ -55,6 +55,7 @@ import {
 import { createVscodeMarketplaceClient } from './lib/vscode-marketplace.mjs';
 import { createThemeMarketplaceController } from './lib/theme-marketplace-controller.mjs';
 import { resolveBrowserApi } from './lib/browser-api.mjs';
+import { startHotReload } from './lib/masud-hot-reload.mjs';
 import { installLoopbackCorsRules, handleLoopbackFetchMessage, LOOPBACK_FETCH_MESSAGE } from './lib/loopback-cors.mjs';
 import { applyConnectionHeaderRules, createHeaderRuleSync, extensionInitiatorHost } from './lib/connection-headers.mjs';
 import { SYNC_GATEWAY_RULES_MESSAGE, PendingPairingGatewayUrls, applyGatewayOriginRule } from './lib/gateway-origin-rule.mjs';
@@ -235,6 +236,8 @@ function syncBackgroundTaskBrowser() {
   return backgroundTaskBrowser?.sync().catch(() => {});
 }
 void syncBackgroundTaskBrowser();
+// Local mod: pick up a newly deployed build without a manual Reload.
+startHotReload(browserApi, { isBusy: () => backgroundTaskBrowser?.busy() });
 const extensionOrigin = (() => {
   try {
     const parsed = new URL(browserApi.runtime.getURL(''));

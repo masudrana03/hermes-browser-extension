@@ -116,6 +116,17 @@ assert.ok((await call('browser_snapshot', { tab_id: 1 })).ok);
 data.hermesTrustedDomains = [];
 assert.equal((await call('browser_snapshot', { tab_id: 1 })).error.code, 'lease_not_owned');
 
+// a domain added from Hermes chat works, and removing it revokes access
+let managed = ['web.telegram.org'];
+globalThis.chrome = { runtime: { getURL: (file) => file } };
+const realFetch = globalThis.fetch;
+globalThis.fetch = async () => ({ json: async () => ({ domains: managed }) });
+assert.ok((await call('browser_snapshot', { tab_id: 1 })).ok);
+managed = [];
+assert.equal((await call('browser_snapshot', { tab_id: 1 })).error.code, 'lease_not_owned');
+globalThis.fetch = realFetch;
+delete globalThis.chrome;
+
 assert.ok(tabMap.has(1) && tabMap.has(2));
 console.log('ALL PASS');
 process.exit(0);

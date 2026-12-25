@@ -1,6 +1,19 @@
 // Local mod: domains whose already-open tabs Hermes may use without Attach.
 export const TRUSTED_DOMAINS_KEY = 'hermesTrustedDomains';
 
+// Domains added from Hermes chat (scripts/masud-trust.mjs). Read on every use,
+// so adding or removing one takes effect without a reload.
+export async function readManagedDomains() {
+  try {
+    const url = globalThis.chrome?.runtime?.getURL?.('trusted-domains.json');
+    if (!url) return [];
+    const data = await (await fetch(url, { cache: 'no-store' })).json();
+    return Array.isArray(data?.domains) ? data.domains : [];
+  } catch {
+    return [];
+  }
+}
+
 const SECOND_LEVEL = new Set(['ac', 'co', 'com', 'edu', 'gov', 'net', 'org']);
 
 // 'https://app.example.com/x' -> 'app.example.com'; '*.example.com' stays; '' if unusable.

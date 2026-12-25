@@ -5,7 +5,7 @@ import { sha256Hex } from './browser-control-artifacts.mjs';
 import { validateBrowserControlUrl } from './browser-control-safety.mjs';
 import { safeNetworkUrl } from './browser-control-executor.mjs';
 import { redactSensitiveText } from './browser-context-protocol.mjs';
-import { isTrustedUrl, TRUSTED_DOMAINS_KEY } from './trusted-domains.mjs';
+import { isTrustedUrl, readManagedDomains, TRUSTED_DOMAINS_KEY } from './trusted-domains.mjs';
 
 export const BACKGROUND_BROWSER_CONSENT = 'hermesBackgroundBrowserConsent';
 export const BACKGROUND_BROWSER_GRANT_OWNER = 'hermesBackgroundBrowserGrantOwner';
@@ -146,7 +146,9 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
         buttons: [{ title: 'হ্যাঁ, বন্ধ করো' }, { title: 'রেখে দাও' }],
         requireInteraction: true,
       }, () => void chrome.runtime.lastError);
-    } catch {}
+    } catch {
+      // No notifications API: the idle close still runs.
+    }
   }
 
   async function closeIdleTabsTick() {
@@ -173,7 +175,9 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
         await writeLedger(ledger);
         askToCloseTabs(live.length);
       }
-    } catch {}
+    } catch {
+      // Cleanup is best effort; the next tick tries again.
+    }
   }
 
   notifications?.onButtonClicked?.addListener((notificationId, buttonIndex) => {
@@ -383,7 +387,7 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
   // Attach. Such leases are marked `trusted`: never closed, grouped or ledgered.
   async function readTrustedDomains() {
     const stored = await storage.local.get(TRUSTED_DOMAINS_KEY).catch(() => ({}));
-    return stored?.[TRUSTED_DOMAINS_KEY] || [];
+    return [...(stored?.[TRUSTED_DOMAINS_KEY] || []), ...await readManagedDomains()];
   }
 
   function onTrustedDomain(tab, domains) {
@@ -920,6 +924,7 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
       }
       return this.sync();
     },
+    busy: () => pending.size > 0,
     sync() {
       sync = sync.catch(() => {}).then(reconcile);
       return sync;

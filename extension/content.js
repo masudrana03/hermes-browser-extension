@@ -18,6 +18,9 @@
 (() => {
   const boot = () => {
   const browserApi = globalThis.hermesBrowserApi;
+  // Local mod: after an extension reload this script stays in the open tab and
+  // sendMessage throws synchronously. async turns that into a rejection for .catch.
+  const sendToExtension = async (message) => browserApi.runtime.sendMessage(message);
   const CONTENT_SCRIPT_VERSION = '2026-07-16-extraction-site-adapters-v1';
   const previousListener = globalThis.__HERMES_BROWSER_CONTENT_LISTENER__;
   if (previousListener) {
@@ -520,12 +523,12 @@
     clearHighlight();
     detachGlobalPickHandlers();
     if (cancelled) {
-      browserApi.runtime.sendMessage({
+      sendToExtension({
         type: ELEMENT_PICK_MESSAGES.CANCELLED,
         url: location.href,
       }).catch(() => {});
     } else if (pickedElement) {
-      browserApi.runtime.sendMessage({
+      sendToExtension({
         type: ELEMENT_PICK_MESSAGES.RESULT,
         url: location.href,
         pickedElement,
@@ -574,7 +577,7 @@
           rect: snapshot.boundingBox,
           theme,
           onQueue: (note) => {
-            browserApi.runtime.sendMessage({
+            sendToExtension({
               type: HermesPageAnnotation?.PAGE_ANNOTATION_MESSAGES?.CARD_SUBMIT || 'HERMES_PAGE_COMMENT_CARD_SUBMIT',
               action: 'queue',
               note,
@@ -583,7 +586,7 @@
             }).catch(() => {});
           },
           onSend: (note) => {
-            browserApi.runtime.sendMessage({
+            sendToExtension({
               type: HermesPageAnnotation?.PAGE_ANNOTATION_MESSAGES?.CARD_SUBMIT || 'HERMES_PAGE_COMMENT_CARD_SUBMIT',
               action: 'send',
               note,
@@ -592,7 +595,7 @@
             }).catch(() => {});
           },
           onCancel: () => {
-            browserApi.runtime.sendMessage({
+            sendToExtension({
               type: HermesPageAnnotation?.PAGE_ANNOTATION_MESSAGES?.CARD_CANCEL || 'HERMES_PAGE_COMMENT_CARD_CANCEL',
               url: location.href,
             }).catch(() => {});
@@ -632,7 +635,7 @@
     document.addEventListener('click', onPickClick, true);
     document.addEventListener('keydown', onPickKeydown, true);
     globalThis.__HERMES_ELEMENT_PICK_HANDLERS__ = { onPickMouseMove, onPickClick, onPickKeydown };
-    browserApi.runtime.sendMessage({ type: ELEMENT_PICK_MESSAGES.PICKING, url: location.href }).catch(() => {});
+    sendToExtension({ type: ELEMENT_PICK_MESSAGES.PICKING, url: location.href }).catch(() => {});
     return { ok: true };
   }
 
@@ -645,7 +648,7 @@
   const annotationController = HermesPageAnnotation?.createPageAnnotationController?.({
     document,
     sendMessage: (message) => {
-      browserApi.runtime.sendMessage(message).catch(() => {});
+      sendToExtension(message).catch(() => {});
     },
   }) || null;
 
@@ -676,7 +679,7 @@
     event.preventDefault();
     event.stopPropagation();
     abortPageOverlays();
-    browserApi.runtime.sendMessage({
+    sendToExtension({
       type: HermesPageAnnotation?.PAGE_ANNOTATION_MESSAGES?.CARD_CANCEL || 'HERMES_PAGE_COMMENT_CARD_CANCEL',
       url: location.href,
     }).catch(() => {});
@@ -686,7 +689,7 @@
   // generation to the MV3 worker. The message carries no page URL or content;
   // sender.tab/frameId are supplied by the browser and cannot be spoofed by the
   // page. It also wakes a suspended worker without requiring the side panel.
-  browserApi.runtime.sendMessage({ type: 'HERMES_CONTROLLER_DOCUMENT_READY' }).catch(() => {});
+  sendToExtension({ type: 'HERMES_CONTROLLER_DOCUMENT_READY' }).catch(() => {});
 
   const messageListener = (message, _sender, sendResponse) => {
     if (message?.type === BROWSER_CONTROL_INDICATOR_MESSAGE) {
