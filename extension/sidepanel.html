@@ -1443,6 +1443,15 @@
               </label>
               <small id="activeTaskTabsStatus" role="status" data-i18n-runtime></small>
             </div>
+            <div class="browser-control-config" id="trustedDomainsSetting">
+              <label class="browser-control-field">
+                <span>Trusted domains</span>
+                <textarea id="trustedDomainsInput" data-settings-live rows="4" spellcheck="false" placeholder="example.com&#10;*.example.com"></textarea>
+                <small>Hermes can use your open tabs on these domains without Attach (needs Background task tabs on). Do not add banking, email or payment sites.</small>
+              </label>
+              <button id="trustedDomainsSave" class="browser-control-action secondary" type="button">Save domains</button>
+              <small id="trustedDomainsStatus" role="status"></small>
+            </div>
             <div id="firefoxScreenshotSetting" class="browser-control-config firefox-screenshot-setting" hidden>
               <div class="browser-control-field">
                 <span id="firefoxScreenshotTitle" data-i18n="firefox_screenshots.title">Model screenshots on Firefox</span>
@@ -2054,5 +2063,6 @@
     </section>
 
     <script type="module" src="sidepanel.js"></script>
+    <script type="module" src="lib/trusted-domains-ui.mjs"></script>
   </body>
 </html>

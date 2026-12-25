@@ -5,6 +5,7 @@ import { sha256Hex } from './browser-control-artifacts.mjs';
 import { validateBrowserControlUrl } from './browser-control-safety.mjs';
 import { safeNetworkUrl } from './browser-control-executor.mjs';
 import { redactSensitiveText } from './browser-context-protocol.mjs';
+import { isTrustedUrl, TRUSTED_DOMAINS_KEY } from './trusted-domains.mjs';
 
 export const BACKGROUND_BROWSER_CONSENT = 'hermesBackgroundBrowserConsent';
 export const BACKGROUND_BROWSER_GRANT_OWNER = 'hermesBackgroundBrowserGrantOwner';
@@ -99,7 +100,7 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
   // --- Idle tab cleanup: persist which tabs Hermes opened, ask the person when
   // work goes quiet, close instantly on "yes", hard-close after idle otherwise.
   async function readLedger() {
-    const stored = await storage.session.get(BACKGROUND_TAB_LEDGER).catch(() => ({}));
+    const stored = await storage.session?.get?.(BACKGROUND_TAB_LEDGER)?.catch?.(() => ({}));
     const ledger = stored?.[BACKGROUND_TAB_LEDGER];
     return ledger && Array.isArray(ledger.entries)
       ? ledger
@@ -107,7 +108,7 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
   }
 
   function writeLedger(ledger) {
-    return storage.session.set({ [BACKGROUND_TAB_LEDGER]: ledger }).catch(() => {});
+    return storage.session?.set?.({ [BACKGROUND_TAB_LEDGER]: ledger })?.catch?.(() => {});
   }
 
   async function recordLedgerTab(tabId, groupId) {
@@ -131,7 +132,7 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
   async function closeLedgerTabs() {
     const ledger = await readLedger();
     for (const { tabId } of ledger.entries) await tabs.remove(tabId).catch(() => {});
-    await storage.session.remove(BACKGROUND_TAB_LEDGER).catch(() => {});
+    await storage.session?.remove?.(BACKGROUND_TAB_LEDGER)?.catch?.(() => {});
     notifications?.clear(TAB_CLOSE_NOTIFICATION, () => void chrome.runtime.lastError);
   }
 
@@ -158,13 +159,13 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
         if (await getTab(entry.tabId)) live.push(entry);
       }
       if (!live.length) {
-        await storage.session.remove(BACKGROUND_TAB_LEDGER).catch(() => {});
+        await storage.session?.remove?.(BACKGROUND_TAB_LEDGER)?.catch?.(() => {});
         return;
       }
       const idleMs = Date.now() - Number(ledger.activityAt || 0);
       if (idleMs >= TAB_IDLE_CLOSE_MS) {
         for (const { tabId } of live) await tabs.remove(tabId).catch(() => {});
-        await storage.session.remove(BACKGROUND_TAB_LEDGER).catch(() => {});
+        await storage.session?.remove?.(BACKGROUND_TAB_LEDGER)?.catch?.(() => {});
         return;
       }
       if (idleMs >= TAB_IDLE_ASK_MS && !ledger.asked) {
@@ -378,12 +379,35 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
     }
   }
 
+  // --- Trusted domains: the person's own tabs on these hosts are usable without
+  // Attach. Such leases are marked `trusted`: never closed, grouped or ledgered.
+  async function readTrustedDomains() {
+    const stored = await storage.local.get(TRUSTED_DOMAINS_KEY).catch(() => ({}));
+    return stored?.[TRUSTED_DOMAINS_KEY] || [];
+  }
+
+  function onTrustedDomain(tab, domains) {
+    return Boolean(tab) && !tab.incognito
+      && [tab.url, tab.pendingUrl].filter(Boolean).every((url) => (
+        isTrustedUrl(url, domains) && validateBrowserControlUrl(url).ok
+      ))
+      && Boolean(tab.url || tab.pendingUrl);
+  }
+
+  const ownedIds = (state) => [...state.tabs].filter(([, lease]) => !lease.trusted).map(([id]) => id);
+
+  async function dropTrustedLease(state, id) {
+    state.tabs.delete(id);
+    if (state.lastTab === id) state.lastTab = ownedIds(state)[0] ?? null;
+    await runtime.releaseTab(id);
+  }
+
   async function groupTab(state, tab, signal) {
     const members = state.groupId === null ? [] : await tabs.query({ groupId: state.groupId });
     signal.throwIfAborted();
     // A person may move their own tab into the group. Leave that group alone.
     if (members.length && members.every((member) => (
-      state.tabs.has(member.id) && member.windowId === tab.windowId
+      ownedIds(state).includes(member.id) && member.windowId === tab.windowId
     ))) {
       return tabs.group({ tabIds: [tab.id], groupId: state.groupId });
     }
@@ -415,7 +439,6 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
       const lease = { document: 1, leaseId: crypto.randomUUID(), url: updated.url || 'about:blank', first: { status: false, url: false } };
       state.tabs.set(tab.id, lease);
       state.lastTab = tab.id;
-      await recordLedgerTab(tab.id, state.groupId);
       const loading = waitForLoad(tab.id, {
         signal, startUrl: 'about:blank', sawLoading: updated.status === 'loading', timeoutMs: 10_000,
       });
@@ -439,6 +462,7 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
       signal.throwIfAborted();
       lease.url = loaded.url;
       delete lease.first;
+      await recordLedgerTab(tab.id, state.groupId);
       const settled = raising ? await raising : null;
       if (settled?.error) throw settled.error;
       return {
@@ -481,12 +505,18 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
     const state = sessions.get(sessionId) || { tabs: new Map(), groupId: null, lastTab: null };
     signal.throwIfAborted();
     if (action === 'browser_tabs') {
-      const owned = await Promise.all([...state.tabs.keys()].map(getTab));
-      return { ok: true, result: { tabs: owned.filter(Boolean).map(tabView) } };
+      const owned = await Promise.all(ownedIds(state).map(getTab));
+      const domains = await readTrustedDomains();
+      const trusted = domains.length
+        ? (await tabs.query({ windowType: 'normal' })).filter((tab) => (
+          onTrustedDomain(tab, domains) && !ownedIds(state).includes(tab.id)
+        ))
+        : [];
+      return { ok: true, result: { tabs: [...owned.filter(Boolean), ...trusted].map(tabView) } };
     }
     if (action === 'browser_tab_group') {
       const ids = args.tab_ids;
-      if (!Array.isArray(ids) || !ids.length || ids.some((id) => !state.tabs.has(Number(id)))) {
+      if (!Array.isArray(ids) || !ids.length || ids.some((id) => !ownedIds(state).includes(Number(id)))) {
         return failure('lease_not_owned', 'Every tab must have been opened by this Hermes session.');
       }
       const members = await Promise.all(ids.map((id) => getTab(Number(id))));
@@ -495,7 +525,7 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
       }
       return failure('group_changed', 'Chrome tabs opened by Hermes are grouped automatically.');
     }
-    if (action === 'browser_tab_create' || (action === 'browser_navigate' && !state.tabs.size && args.tab_id == null)) {
+    if (action === 'browser_tab_create' || (action === 'browser_navigate' && !ownedIds(state).length && args.tab_id == null)) {
       const raise = activeTaskTabs
         ? (createdId, lease, windowId, stopSignal) => {
           sessions.set(sessionId, state);
@@ -547,6 +577,8 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
       const activateId = Number(args.tab_id);
       const lease = state.tabs.get(activateId);
       if (!lease) return failure('lease_not_owned', 'Use tab_create to open a tab owned by this Hermes session.');
+      // Local mod: never switch the person to one of their own (trusted-domain) tabs.
+      if (lease.trusted) return failure('lease_not_owned', 'Only tabs Hermes opened can be brought forward.');
       const target = await getTab(activateId);
       if (!target) return failure('lease_not_owned', 'The task tab is no longer available.');
       return withWindowLock(target.windowId, async () => {
@@ -597,11 +629,32 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
       return failure('background_action_unavailable', 'This action is unavailable in background task tabs.');
     }
 
-    const id = Number(args.tab_id ?? (state.tabs.has(state.lastTab) ? state.lastTab : state.tabs.keys().next().value));
-    const lease = state.tabs.get(id);
-    if (!lease) return failure('lease_not_owned', 'Use tab_create to open a tab owned by this Hermes session.');
+    let fallback = state.tabs.has(state.lastTab) ? state.lastTab : state.tabs.keys().next().value;
+    // Navigating without a tab id must never steer the person's own tab.
+    if (action === 'browser_navigate' && state.tabs.get(fallback)?.trusted) fallback = ownedIds(state)[0];
+    const id = Number(args.tab_id ?? fallback);
+    const domains = await readTrustedDomains();
+    let lease = state.tabs.get(id);
+    if (!lease) {
+      const candidate = args.tab_id != null ? await getTab(id) : null;
+      if (!onTrustedDomain(candidate, domains)) {
+        return failure('lease_not_owned', 'Use tab_create to open a tab owned by this Hermes session.');
+      }
+      lease = { document: 1, leaseId: crypto.randomUUID(), url: candidate.url, trusted: true };
+      state.tabs.set(id, lease);
+      sessions.set(sessionId, state);
+    }
     const tab = await getTab(id);
     if (!tab || tab.incognito || !state.tabs.has(id)) return failure('lease_not_owned', 'The task tab is no longer available.');
+    if (lease.trusted) {
+      if (!onTrustedDomain(tab, domains)) {
+        await dropTrustedLease(state, id);
+        return failure('lease_not_owned', 'This tab is no longer on a trusted domain.');
+      }
+      if (action === 'browser_navigate' && !isTrustedUrl(args.url, domains)) {
+        return failure('restricted_url', 'Use tab_create for pages outside the trusted domains.');
+      }
+    }
     if (lease.url !== tab.url) {
       lease.url = tab.url;
       lease.document += 1;
@@ -632,6 +685,11 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
         currentDocumentGeneration: () => lease.document,
         controlHalted: () => signal.aborted || !state.tabs.has(id),
       }, { browserControlEnabled: true });
+      // A click can leave the trusted domain; do not hand back that page.
+      if (lease.trusted && !onTrustedDomain(await getTab(id), await readTrustedDomains())) {
+        await dropTrustedLease(state, id);
+        return failure('lease_not_owned', 'The action left the trusted domain, so access to this tab ended.');
+      }
       if (result.ok) state.lastTab = id;
       return result;
     };
@@ -741,6 +799,7 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
     await alarms.create(BACKGROUND_BROWSER_ALARM, { periodInMinutes: 0.5 });
     if (alarmRevision !== revision) return;
     await closeIdleTabsTick();
+    if (alarmRevision !== revision) return;
     if (connection) {
       try {
         await connection.heartbeat();

@@ -8,7 +8,7 @@
     "description": "Hermes Browser extensionShortName"
   },
   "extensionDescription": {
-    "message": "Browser-native side panel for Hermes Agent. Connect web context to your local or remote Hermes runtime.",
+    "message": "Masud Rana's fork. Browser-native side panel for Hermes Agent. Connect web context to your local or remote Hermes runtime.",
     "description": "Hermes Browser extensionDescription"
   },
   "openExtension": {
