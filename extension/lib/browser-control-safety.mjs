@@ -70,7 +70,7 @@ function spaceActivatesFocus(focused = {}) {
 const SENSITIVE_AUTOCOMPLETE_RE = /\b(?:cc-[a-z-]+|one-time-code|current-password|new-password)\b/i;
 
 // Why a key must not be typed into the focused field, or '' when it may: the same fields browser_type refuses.
-function focusedFieldRefusal(focused = {}) {
+export function focusedFieldRefusal(focused = {}) {
   if (compact(focused?.inputType).toLowerCase() === 'password') return 'sensitive-credential-field';
   const descriptor = targetDescriptor(focused);
   if (PAYMENT_RE.test(descriptor) || /\bcc-[a-z-]+\b/i.test(descriptor)) return 'sensitive-payment-field';

@@ -1452,6 +1452,14 @@
               <button id="trustedDomainsSave" class="browser-control-action secondary" type="button">Save domains</button>
               <small id="trustedDomainsStatus" role="status"></small>
             </div>
+            <div class="browser-control-config" id="accessPasswordSetting">
+              <strong>Access password</strong>
+              <p class="settings-prose">Asked in Hermes before it deletes something or types into a password or card field. Payments are always yours to click.</p>
+              <input id="accessPasswordCurrent" data-settings-live type="password" autocomplete="off" placeholder="Current password" />
+              <input id="accessPasswordNew" data-settings-live type="password" autocomplete="off" placeholder="New password (6+ characters)" />
+              <button id="accessPasswordSave" class="browser-control-action secondary" type="button">Change password</button>
+              <small id="accessPasswordStatus" role="status"></small>
+            </div>
             <div id="firefoxScreenshotSetting" class="browser-control-config firefox-screenshot-setting" hidden>
               <div class="browser-control-field">
                 <span id="firefoxScreenshotTitle" data-i18n="firefox_screenshots.title">Model screenshots on Firefox</span>
@@ -2064,5 +2072,6 @@
 
     <script type="module" src="sidepanel.js"></script>
     <script type="module" src="lib/trusted-domains-ui.mjs"></script>
+    <script type="module" src="lib/masud-access-gate-ui.mjs"></script>
   </body>
 </html>

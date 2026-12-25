@@ -498,9 +498,42 @@ def _tool_call_id(passed: Any = None) -> Optional[str]:
 # ── Dispatch ──────────────────────────────────────────────────────────
 
 
+# Local mod: the access password. The extension asks for it, the person types it into a masked
+# card, and it goes straight back to the extension: never into the conversation.
+ACCESS_ARGUMENT = "_access_password"
+
+
+def _ask_access_password(what: str) -> str:
+    from agent.vault_backends.unlock import VaultPromptUnavailable, can_prompt_here, get_unlock_prompt_callback
+
+    if not can_prompt_here():
+        return ""
+    try:
+        return get_unlock_prompt_callback()("hermes-browser", f"Hermes Browser to {what}") or ""
+    except VaultPromptUnavailable:
+        return ""
+
+
+def _dispatch_gated(broker: ControlBroker, scope: Any, *, arguments: dict[str, Any], **command: Any) -> Any:
+    try:
+        return broker.dispatch(scope, arguments=arguments, **command)
+    except ControllerRejected as error:
+        detail = error.detail if isinstance(error.detail, dict) else {}
+        if detail.get("code") != "access_password_required":
+            raise
+        password = _ask_access_password(str(detail.get("message") or "run this action")[:200])
+        if not password:
+            raise ControllerRejected("access password not given", {
+                "code": "access_password_not_given",
+                "message": "The person did not give the access password, so nothing was done. Do not try another way.",
+            }) from None
+        return broker.dispatch(scope, arguments={**arguments, ACCESS_ARGUMENT: password}, **command)
+
+
 def run_control_action(action: str, args: Any, kwargs: Optional[dict[str, Any]] = None) -> str:
     """Run one action in this session's browser and return the result or a plain error, as a string."""
-    values = args if isinstance(args, dict) else {}
+    # Only the masked card may supply the password, so one sent by the model is dropped.
+    values = {key: value for key, value in args.items() if key != ACCESS_ARGUMENT} if isinstance(args, dict) else {}
     session_id = _trusted_identifier((kwargs or {}).get("session_id"))
     if not session_id or session_id == BACKGROUND_SESSION:
         return _failure("no_session", "Hermes did not say which session this call belongs to, so no browser can be chosen.")
@@ -556,7 +589,7 @@ def run_control_action(action: str, args: Any, kwargs: Optional[dict[str, Any]] 
     try:
         if scopes:
             try:
-                result = broker.dispatch(scopes[0], action=action, arguments=values, tool_call_id=tool_call_id)
+                result = _dispatch_gated(broker, scopes[0], action=action, arguments=values, tool_call_id=tool_call_id)
                 return _result_text(action, result)
             except ControllerRejected as error:
                 # Only a pre-execution refusal permits trying the isolated lane.
@@ -569,8 +602,8 @@ def run_control_action(action: str, args: Any, kwargs: Optional[dict[str, Any]] 
                 "background_action_unavailable",
                 f"{tool} is unavailable in background task tabs. Use individual page actions or manually attach a tab.",
             )
-        result = broker.dispatch(
-            background_scopes[0], action=action, arguments=values, tool_call_id=tool_call_id,
+        result = _dispatch_gated(
+            broker, background_scopes[0], action=action, arguments=values, tool_call_id=tool_call_id,
             background_session=_background_chat(session_id, profile),
         )
     except ControllerUnavailable:

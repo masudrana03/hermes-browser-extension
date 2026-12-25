@@ -13,6 +13,7 @@ import {
 } from './browser-control-artifacts.mjs';
 import { MAX_INLINE_SCREENSHOT_CHARS } from './screenshot-limits.mjs';
 import { controlToolName } from './control-tool-names.mjs';
+import { ACCESS_ARGUMENT, accessRefusal, classifyAccess } from './masud-access-gate.mjs';
 import { renderControlSnapshot, SNAPSHOT_VIEW_BUDGETS } from './browser-control-snapshot-view.mjs';
 
 const MAX_RESULT_TEXT = 100_000;
@@ -669,6 +670,9 @@ export function createBrowserControlExecutor({
 
     const action = compact(frame.action, 120);
     const args = frame.arguments && typeof frame.arguments === 'object' ? { ...frame.arguments } : {};
+    // Local mod: taken out first, so it never reaches an approval, a log or the page.
+    const accessPassword = args[ACCESS_ARGUMENT];
+    delete args[ACCESS_ARGUMENT];
     const ownedTabs = new Set(Array.from(leasedTabIds || []).map(Number).filter((tabId) => Number.isInteger(tabId) && tabId > 0));
     if (!ownedTabs.size) ownedTabs.add(scope.tabId);
     const controllerOwnedTabs = new Set(Array.from(ownedTabIds || []).map(Number).filter((tabId) => Number.isInteger(tabId) && tabId > 0));
@@ -1008,7 +1012,21 @@ export function createBrowserControlExecutor({
         ? await yoloModeReading(classified, { action, target, destination, signal: controller.signal })
         : { enabled: false };
       if (controller.signal.aborted) return errorOutcome(terminalCode || 'cancelled', terminalMessage || 'The command was cancelled.');
-      const policy = applyYoloMode(classified, { action, target, destination, ...yolo });
+      let policy = applyYoloMode(classified, { action, target, destination, ...yolo });
+      // Local mod: the access gate. Other blocks (restricted pages and the like) stay as they are.
+      const blockedReason = policy.risk === BROWSER_CONTROL_RISKS.BLOCKED ? String(policy.reason || '') : '';
+      if (boundedDeveloperMode && (!blockedReason || blockedReason === 'secret-text' || blockedReason.startsWith('sensitive-'))) {
+        const guard = classifyAccess({
+          action, args, target, focused: pageState.focused, currentUrl: pageState.currentUrl, blockedReason,
+        });
+        if (guard) {
+          const refusal = await accessRefusal(guard, {
+            password: accessPassword, inBatch: Boolean(step), storage: globalThis.chrome?.storage?.local,
+          });
+          if (refusal) return errorOutcome(refusal.code, refusal.message);
+          if (blockedReason) policy = { risk: BROWSER_CONTROL_RISKS.SAFE, reason: 'access-password' };
+        }
+      }
       if (policy.risk === BROWSER_CONTROL_RISKS.BLOCKED) {
         return errorOutcome(
           'sensitive_action_blocked',
@@ -1384,6 +1402,7 @@ export function createBrowserControlExecutor({
         }
         const stepArgs = { ...raw };
         delete stepArgs.action;
+        delete stepArgs[ACCESS_ARGUMENT];
         steps.push({ action: stepAction, args: stepArgs });
       }
       return { ok: true, steps, stopOnError: batchArgs.stop_on_error !== false };
