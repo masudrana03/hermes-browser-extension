@@ -447,7 +447,13 @@
   }
 
   function assetUrl(path) {
-    return browserApi.runtime.getURL(`${extensionRoot}${path}`);
+    // Local mod: a copy left in a tab after an extension reload still hears theme
+    // changes, and getURL throws there.
+    try {
+      return browserApi.runtime.getURL(`${extensionRoot}${path}`);
+    } catch {
+      return '';
+    }
   }
 
   function maskWith(element, path) {
