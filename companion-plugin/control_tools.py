@@ -514,20 +514,43 @@ def _ask_access_password(what: str) -> str:
         return ""
 
 
-def _dispatch_gated(broker: ControlBroker, scope: Any, *, arguments: dict[str, Any], **command: Any) -> Any:
+# Passwords that already worked, per chat session. Process memory only: a new chat or a
+# Hermes restart asks again.
+_session_passwords: dict[str, str] = {}
+
+
+def _dispatch_gated(
+    broker: ControlBroker, scope: Any, *, unlock_key: str, arguments: dict[str, Any], **command: Any
+) -> Any:
+    def send(password: str) -> Any:
+        return broker.dispatch(scope, arguments={**arguments, ACCESS_ARGUMENT: password}, **command)
+
+    def refusal_code(error: ControllerRejected) -> str:
+        return error.detail.get("code", "") if isinstance(error.detail, dict) else ""
+
     try:
         return broker.dispatch(scope, arguments=arguments, **command)
     except ControllerRejected as error:
-        detail = error.detail if isinstance(error.detail, dict) else {}
-        if detail.get("code") != "access_password_required":
+        if refusal_code(error) != "access_password_required":
             raise
-        password = _ask_access_password(str(detail.get("message") or "run this action")[:200])
-        if not password:
-            raise ControllerRejected("access password not given", {
-                "code": "access_password_not_given",
-                "message": "The person did not give the access password, so nothing was done. Do not try another way.",
-            }) from None
-        return broker.dispatch(scope, arguments={**arguments, ACCESS_ARGUMENT: password}, **command)
+        what = str(error.detail.get("message") or "run this action")[:200]
+    remembered = _session_passwords.get(unlock_key)
+    if remembered:
+        try:
+            return send(remembered)
+        except ControllerRejected as error:
+            if refusal_code(error) != "access_password_wrong":
+                raise
+            _session_passwords.pop(unlock_key, None)  # changed in the side panel
+    password = _ask_access_password(what)
+    if not password:
+        raise ControllerRejected("access password not given", {
+            "code": "access_password_not_given",
+            "message": "The person did not give the access password, so nothing was done. Do not try another way.",
+        })
+    result = send(password)
+    _session_passwords[unlock_key] = password
+    return result
 
 
 def run_control_action(action: str, args: Any, kwargs: Optional[dict[str, Any]] = None) -> str:
@@ -589,7 +612,10 @@ def run_control_action(action: str, args: Any, kwargs: Optional[dict[str, Any]] 
     try:
         if scopes:
             try:
-                result = _dispatch_gated(broker, scopes[0], action=action, arguments=values, tool_call_id=tool_call_id)
+                result = _dispatch_gated(
+                    broker, scopes[0], unlock_key=f"{profile}:{session_id}", action=action, arguments=values,
+                    tool_call_id=tool_call_id,
+                )
                 return _result_text(action, result)
             except ControllerRejected as error:
                 # Only a pre-execution refusal permits trying the isolated lane.
@@ -603,7 +629,7 @@ def run_control_action(action: str, args: Any, kwargs: Optional[dict[str, Any]] 
                 f"{tool} is unavailable in background task tabs. Use individual page actions or manually attach a tab.",
             )
         result = _dispatch_gated(
-            broker, background_scopes[0], action=action, arguments=values, tool_call_id=tool_call_id,
+            broker, background_scopes[0], unlock_key=f"{profile}:{session_id}", action=action, arguments=values, tool_call_id=tool_call_id,
             background_session=_background_chat(session_id, profile),
         )
     except ControllerUnavailable:
