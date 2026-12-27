@@ -47,7 +47,8 @@ const sessionArea = {
 let clickGoesTo = null;
 let onFrame;
 const replies = new Map();
-const browser = createBackgroundTaskBrowser({
+const build = (options) => createBackgroundTaskBrowser({
+  ...options,
   product: {},
   browserApi: {
     storage: { local: area, session: sessionArea },
@@ -79,6 +80,7 @@ const browser = createBackgroundTaskBrowser({
     },
   },
 });
+const browser = build({});
 await browser.sync();
 const { CONTROLLER_METHODS } = await import(`${E}/controller-protocol.mjs`);
 let n = 0;
@@ -131,5 +133,26 @@ assert.equal((await call('browser_snapshot', { tab_id: 1 })).error.code, 'site_a
 assert.equal((await call('browser_snapshot', { tab_id: 2 })).error.code, 'lease_not_owned');
 assert.ok(tabMap.has(1) && tabMap.has(2) && tabMap.has(3));
 assert.deepEqual(removed, [], 'a person tab is never closed');
+// --- opening a link: locked sites ask, the person's password unlocks the host
+sessionStore.clear();
+await build({ requireSiteAccess: true }).sync();
+for (const action of ['browser_tab_create', 'browser_navigate']) {
+  const locked = await call(action, { url: 'https://link.test/page' });
+  assert.equal(locked.error.code, 'site_access_required', action);
+  assert.match(locked.error.message, /open link\.test/);
+}
+const before = tabMap.size;
+assert.equal((await call('browser_tab_create', { url: 'https://link.test/', _access_password: 'nope' })).error.code,
+  'site_access_password_wrong');
+assert.equal(tabMap.size, before, 'nothing opens without the right password');
+assert.ok((await call('browser_tab_create', { url: 'https://link.test/a', _access_password: 'hermes1234' })).ok);
+assert.ok((await call('browser_tab_create', { url: 'https://link.test/b' })).ok, 'same host, no password again');
+assert.ok((await call('browser_navigate', { url: 'https://link.test/c' })).ok);
+assert.equal((await call('browser_navigate', { url: 'https://else.test/' })).error.code, 'site_access_required');
+data.hermesTrustedDomains = ['else.test'];
+assert.ok((await call('browser_navigate', { url: 'https://else.test/' })).ok, 'trusted domains never ask');
+data.hermesTrustedDomains = [];
+assert.ok((await call('browser_tab_create', { url: 'http://myserver/', _access_password: 'hermes1234' })).ok);
+assert.ok((await call('browser_tab_create', { url: 'http://myserver/x' })).ok, 'single-label host is remembered');
 console.log('ALL PASS');
 process.exit(0);

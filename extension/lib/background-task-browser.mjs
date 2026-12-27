@@ -7,7 +7,7 @@ import { safeNetworkUrl } from './browser-control-executor.mjs';
 import { redactSensitiveText } from './browser-context-protocol.mjs';
 import { isTrustedUrl, readManagedDomains, TRUSTED_DOMAINS_KEY } from './trusted-domains.mjs';
 import { ACCESS_ARGUMENT, checkAccessPassword } from './masud-access-gate.mjs';
-import { grantSiteAccess, readGrantedHosts, hostOfSiteUrl } from './masud-site-access.mjs';
+import { grantSiteAccess, isSiteGranted, readGrantedHosts, hostOfSiteUrl } from './masud-site-access.mjs';
 
 export const BACKGROUND_BROWSER_CONSENT = 'hermesBackgroundBrowserConsent';
 export const BACKGROUND_BROWSER_GRANT_OWNER = 'hermesBackgroundBrowserGrantOwner';
@@ -75,7 +75,11 @@ export const BACKGROUND_BROWSER_ACTIONS = [
   'browser_tab_close',
 ];
 
-export function createBackgroundTaskBrowser({ browserApi, connector, runtime, product, approvalSurface = null }) {
+export function createBackgroundTaskBrowser({
+  browserApi, connector, runtime, product, approvalSurface = null,
+  // Local mod: opening a site that is neither trusted nor unlocked needs the access password.
+  requireSiteAccess = false,
+}) {
   const { tabs, windows, tabGroups, storage, alarms } = browserApi;
   const { waitForLoad } = createLoadWaiter({ browserApi });
   const sessions = new Map();
@@ -523,6 +527,24 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
     }
     const state = sessions.get(sessionId) || { tabs: new Map(), groupId: null, lastTab: null };
     signal.throwIfAborted();
+    // Local mod (site access): a link to a locked site is opened only after the
+    // person gives the access password; the host then stays unlocked.
+    if (requireSiteAccess && (action === 'browser_tab_create' || action === 'browser_navigate')) {
+      const host = hostOfSiteUrl(args.url);
+      if (host && !isTrustedUrl(args.url, await readAccessDomains()) && !await isSiteGranted(args.url, storage)) {
+        const password = String(args[ACCESS_ARGUMENT] || '');
+        if (!password) {
+          return failure('site_access_required', `open ${host} (stays unlocked until Chrome closes)`);
+        }
+        if (!await checkAccessPassword(password, storage.local)) {
+          return failure('site_access_password_wrong', 'The access password was wrong. The site stays locked.');
+        }
+        if (!await grantSiteAccess(args.url, storage)) {
+          return failure('site_access_not_granted', 'Chrome could not save the site access. Try again.');
+        }
+        signal.throwIfAborted();
+      }
+    }
     if (action === 'browser_tabs') {
       const owned = await Promise.all(ownedIds(state).map(getTab));
       const domains = await readAccessDomains();

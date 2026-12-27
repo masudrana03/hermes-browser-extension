@@ -217,6 +217,7 @@ const approvalSurface = browserProduct.engine === 'chromium' && browserApi.tabGr
   : null;
 const backgroundTaskBrowser = approvalSurface
   ? createBackgroundTaskBrowser({
+      requireSiteAccess: true,
       browserApi, connector: controllerConnector, runtime: browserControlRuntime, product: browserProduct,
       approvalSurface,
     })
