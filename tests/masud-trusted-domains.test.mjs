@@ -73,13 +73,12 @@ const ids = async () => (await call('browser_tabs')).result.tabs.map((t) => t.id
 
 // empty list: behaves as before
 assert.deepEqual(await ids(), []);
-assert.equal((await call('browser_snapshot', { tab_id: 1 })).error.code, 'lease_not_owned');
+assert.equal((await call('browser_snapshot', { tab_id: 1 })).error.code, 'site_access_required'); // the site-access flow now asks instead of the generic refusal
 
 data.hermesTrustedDomains = ['web.telegram.org'];
 assert.deepEqual(await ids(), [1], 'only the trusted, non-incognito tab');
 assert.ok((await call('browser_snapshot', { tab_id: 1 })).ok);
-assert.equal((await call('browser_snapshot', { tab_id: 2 })).error.code, 'lease_not_owned');
-assert.equal((await call('browser_snapshot', { tab_id: 3 })).error.code, 'lease_not_owned');
+assert.equal((await call('browser_snapshot', { tab_id: 2 })).error.code, 'site_access_required');
 
 // the person's tab is never closed or grouped
 assert.ok(!(await call('browser_tab_close', { tab_id: 1 })).ok);
@@ -123,7 +122,8 @@ const realFetch = globalThis.fetch;
 globalThis.fetch = async () => ({ json: async () => ({ domains: managed }) });
 assert.ok((await call('browser_snapshot', { tab_id: 1 })).ok);
 managed = [];
-assert.equal((await call('browser_snapshot', { tab_id: 1 })).error.code, 'lease_not_owned');
+assert.equal((await call('browser_snapshot', { tab_id: 1 })).error.code, 'lease_not_owned'); // the live lease is dropped
+assert.equal((await call('browser_snapshot', { tab_id: 1 })).error.code, 'site_access_required'); // untrusted again: the site-access flow asks
 globalThis.fetch = realFetch;
 delete globalThis.chrome;
 

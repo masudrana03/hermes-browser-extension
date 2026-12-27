@@ -531,6 +531,17 @@ def _dispatch_gated(
     try:
         return broker.dispatch(scope, arguments=arguments, **command)
     except ControllerRejected as error:
+        # Site access: one pop-up per site, never answered from the session's
+        # remembered password -- the person stays in the loop for each site.
+        if refusal_code(error) == "site_access_required":
+            site = str(error.detail.get("message") or "unlock this site")[:200]
+            site_password = _ask_access_password(site)
+            if not site_password:
+                raise ControllerRejected("site access not given", {
+                    "code": "site_access_not_given",
+                    "message": "The person did not give the access password, so the site stays locked for this session. Do not try another way.",
+                })
+            return send(site_password)
         if refusal_code(error) != "access_password_required":
             raise
         what = str(error.detail.get("message") or "run this action")[:200]

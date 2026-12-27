@@ -6,6 +6,8 @@ import { validateBrowserControlUrl } from './browser-control-safety.mjs';
 import { safeNetworkUrl } from './browser-control-executor.mjs';
 import { redactSensitiveText } from './browser-context-protocol.mjs';
 import { isTrustedUrl, readManagedDomains, TRUSTED_DOMAINS_KEY } from './trusted-domains.mjs';
+import { ACCESS_ARGUMENT, checkAccessPassword } from './masud-access-gate.mjs';
+import { grantSiteAccess, readGrantedHosts, hostOfSiteUrl } from './masud-site-access.mjs';
 
 export const BACKGROUND_BROWSER_CONSENT = 'hermesBackgroundBrowserConsent';
 export const BACKGROUND_BROWSER_GRANT_OWNER = 'hermesBackgroundBrowserGrantOwner';
@@ -77,6 +79,10 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
   const { tabs, windows, tabGroups, storage, alarms } = browserApi;
   const { waitForLoad } = createLoadWaiter({ browserApi });
   const sessions = new Map();
+  // Every tab id this browser's Hermes has ever opened (in-memory mirror of the
+  // ledger). A tab on this list is never mistaken for the person's own tab, so
+  // it can never enter the site-access flow.
+  const everOwned = new Set();
   const pending = new Map();
   const controllerId = `background-${crypto.randomUUID()}`;
   let connection;
@@ -390,6 +396,14 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
     return [...(stored?.[TRUSTED_DOMAINS_KEY] || []), ...await readManagedDomains()];
   }
 
+  // Trusted domains plus the hosts the person unlocked with the access password
+  // this browser session. Granted hosts behave exactly like trusted ones: the
+  // person's tabs there are usable, never closed or grouped, and steering them
+  // off the granted host stays refused.
+  async function readAccessDomains() {
+    return [...await readTrustedDomains(), ...await readGrantedHosts(storage)];
+  }
+
   function onTrustedDomain(tab, domains) {
     return Boolean(tab) && !tab.incognito
       && [tab.url, tab.pendingUrl].filter(Boolean).every((url) => (
@@ -466,6 +480,7 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
       signal.throwIfAborted();
       lease.url = loaded.url;
       delete lease.first;
+      everOwned.add(tab.id);
       await recordLedgerTab(tab.id, state.groupId);
       const settled = raising ? await raising : null;
       if (settled?.error) throw settled.error;
@@ -510,7 +525,7 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
     signal.throwIfAborted();
     if (action === 'browser_tabs') {
       const owned = await Promise.all(ownedIds(state).map(getTab));
-      const domains = await readTrustedDomains();
+      const domains = await readAccessDomains();
       const trusted = domains.length
         ? (await tabs.query({ windowType: 'normal' })).filter((tab) => (
           onTrustedDomain(tab, domains) && !ownedIds(state).includes(tab.id)
@@ -637,12 +652,37 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
     // Navigating without a tab id must never steer the person's own tab.
     if (action === 'browser_navigate' && state.tabs.get(fallback)?.trusted) fallback = ownedIds(state)[0];
     const id = Number(args.tab_id ?? fallback);
-    const domains = await readTrustedDomains();
+    let domains = await readAccessDomains();
     let lease = state.tabs.get(id);
     if (!lease) {
       const candidate = args.tab_id != null ? await getTab(id) : null;
       if (!onTrustedDomain(candidate, domains)) {
-        return failure('lease_not_owned', 'Use tab_create to open a tab owned by this Hermes session.');
+        // Local mod (site access): a tab of the person's on an unopened site can
+        // be unlocked for this browser session with the access password, given
+        // through the desktop pop-up. Only the masked card supplies it. Tabs
+        // Hermes itself opened (or orphans of an earlier crash) are never
+        // "site access" — they get the ordinary ownership refusal.
+        const host = hostOfSiteUrl(candidate?.url || candidate?.pendingUrl);
+        const known = everOwned.has(id)
+          || (await readLedger()).entries.some((entry) => Number(entry.tabId) === id);
+        const password = String(args[ACCESS_ARGUMENT] || '');
+        if (!candidate || candidate.incognito || !host || known) {
+          return failure('lease_not_owned', 'Use tab_create to open a tab owned by this Hermes session.');
+        }
+        if (!password) {
+          return failure(
+            'site_access_required',
+            `Using this tab needs site access for ${host}. Ask the person for the access password; with it, `
+            + `${host} and its tabs stay open to this browser session. Do not open a new tab to work around this.`,
+          );
+        }
+        if (!await checkAccessPassword(password, storage.local)) {
+          return failure('site_access_password_wrong', 'The access password was wrong. The site stays locked.');
+        }
+        if (!await grantSiteAccess(candidate.url, storage)) {
+          return failure('site_access_not_granted', 'Chrome could not save the site access. Try again.');
+        }
+        domains = await readAccessDomains();
       }
       lease = { document: 1, leaseId: crypto.randomUUID(), url: candidate.url, trusted: true };
       state.tabs.set(id, lease);
@@ -689,8 +729,8 @@ export function createBackgroundTaskBrowser({ browserApi, connector, runtime, pr
         currentDocumentGeneration: () => lease.document,
         controlHalted: () => signal.aborted || !state.tabs.has(id),
       }, { browserControlEnabled: true });
-      // A click can leave the trusted domain; do not hand back that page.
-      if (lease.trusted && !onTrustedDomain(await getTab(id), await readTrustedDomains())) {
+      // A click can leave the granted site; do not hand back that page.
+      if (lease.trusted && !onTrustedDomain(await getTab(id), await readAccessDomains())) {
         await dropTrustedLease(state, id);
         return failure('lease_not_owned', 'The action left the trusted domain, so access to this tab ended.');
       }
